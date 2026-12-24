@@ -1,0 +1,26 @@
+Options -Indexes
+DirectoryIndex index.php
+
+<FilesMatch "^(composer\.(json|lock)|\.env|README\.md)$">
+    Require all denied
+</FilesMatch>
+
+# Allow resources up to 50 MB (XAMPP defaults to 40 MB).
+<IfModule mod_php.c>
+    php_value upload_max_filesize 64M
+    php_value post_max_size 70M
+    php_value max_execution_time 300
+    php_value max_input_time 300
+</IfModule>
+<IfModule mod_php7.c>
+    php_value upload_max_filesize 64M
+    php_value post_max_size 70M
+    php_value max_execution_time 300
+    php_value max_input_time 300
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
