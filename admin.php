@@ -1,193 +1,188 @@
 <?php
 declare(strict_types=1);
-require_once __DIR__ . '/config/app.php';
-require_once __DIR__ . '/includes/functions.php';
-require_once __DIR__ . '/includes/bootstrap.php';
+require_once __DIR__ . '/includes/admin.php';
 if (!isAdmin()) {
     header('Location: index.php');
     exit;
 }
+$pdo = adminDb();
+$h = fn($v) => escapeHtml((string)$v);
+$page = $_GET['page'] ?? 'dashboard';
+if (!in_array($page, ['dashboard', 'users', 'payments', 'reports', 'settings'], true)) $page = 'dashboard';
+$q = cleanLine($_GET['q'] ?? '');
 
-$pageTitle = 'Digital Library | ' . APP_NAME;
-$pageDescription = 'ElimuHub Digital Library: upload, organize and manage educational resources.';
-$csrfToken = createCsrfToken();
-$maxSizeLabel = formatBytes(MAX_UPLOAD_BYTES);
-$acceptAttr = '.' . implode(',.', array_keys(ALLOWED_EXTENSIONS));
+function rows(PDO $pdo, string $sql, array $args = []): array
+{
+    $st = $pdo->prepare($sql);
+    $st->execute($args);
+    return $st->fetchAll();
+}
 
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    if (!verifyCsrfToken($_POST['csrf_token'] ?? null)) exit('Session expired. Go back and refresh.');
+    $action = $_POST['action'] ?? '';
+    $id = (int)($_POST['id'] ?? 0);
+    $name = trim((string)($_POST['username'] ?? ''));
+    $pass = (string)($_POST['password'] ?? '');
+    $msg = 'Saved.';
+    if ($action === 'add_user') {
+        if (!preg_match('/^[A-Za-z0-9_ .]{3,30}$/', $name) || strlen($pass) < 6) $msg = 'Username needs 3-30 characters and password at least 6.';
+        elseif (rows($pdo, 'SELECT id FROM users WHERE username = ?', [$name])) $msg = 'Username already exists.';
+        else rows($pdo, 'INSERT INTO users (username, password_hash) VALUES (?, ?)', [$name, password_hash($pass, PASSWORD_DEFAULT)]);
+    } elseif ($action === 'toggle') {
+        rows($pdo, 'UPDATE users SET is_active = 1 - is_active WHERE id = ?', [$id]);
+    } elseif ($action === 'delete_user') {
+        rows($pdo, 'DELETE FROM users WHERE id = ?', [$id]);
+    } elseif ($action === 'reset') {
+        if (strlen($pass) < 6) $msg = 'Password needs at least 6 characters.';
+        else rows($pdo, 'UPDATE users SET password_hash = ? WHERE id = ?', [password_hash($pass, PASSWORD_DEFAULT), $id]);
+    } elseif (in_array($action, ['Paid', 'Failed'], true)) {
+        $st = $pdo->prepare("UPDATE payments SET status = ? WHERE id = ? AND status = 'Pending'");
+        $st->execute([$action, $id]);
+        if ($st->rowCount()) {
+            $p = rows($pdo, 'SELECT * FROM payments WHERE id = ?', [$id])[0];
+            $result = $action === 'Paid' ? 'has been confirmed. Thank you!' : 'was rejected. Contact the administrator.';
+            notify($pdo, (int)$p['user_id'], "ElimuHub: your payment of TZS {$p['amount']} (ref {$p['reference']}) $result");
+        }
+    } elseif ($action === 'settings') {
+        $gb = max(1, (int)($_POST['storage_gb'] ?? 5));
+        rows($pdo, 'REPLACE INTO settings VALUES (?, ?)', ['storage_gb', $gb]);
+        if ($pass !== '') {
+            if (strlen($pass) < 8) $msg = 'New admin password needs at least 8 characters.';
+            else rows($pdo, 'REPLACE INTO settings VALUES (?, ?)', ['admin_password', password_hash($pass, PASSWORD_DEFAULT)]);
+        }
+    }
+    $_SESSION['flash'] = $msg;
+    header('Location: admin.php?page=' . $page);
+    exit;
+}
+
+$like = '%' . addcslashes($q, '\\%_') . '%';
+$users = rows($pdo, 'SELECT * FROM users WHERE username LIKE ? OR full_name LIKE ? OR phone LIKE ? ORDER BY id DESC', [$like, $like, $like]);
+$payments = rows($pdo, 'SELECT p.*, COALESCE(u.full_name, u.username) username FROM payments p JOIN users u ON u.id = p.user_id WHERE u.username LIKE ? OR p.reference LIKE ? ORDER BY p.id DESC', [$like, $like]);
+
+if ($page === 'reports' && in_array($_GET['export'] ?? '', ['users', 'payments'], true)) {
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="' . $_GET['export'] . '.csv"');
+    $out = fopen('php://output', 'w');
+    foreach ($_GET['export'] === 'users' ? $users : $payments as $r) {
+        unset($r['password_hash'], $r['otp_hash'], $r['otp_expires'], $r['otp_tries']);
+        fputcsv($out, $r, ',', '"', '\\');
+    }
+    exit;
+}
+
+function form(string $action, int $id, string $label, string $class, string $extra = ''): string
+{
+    return '<form method="post" class="d-inline-flex gap-1 me-1" onsubmit="return confirm(\'Continue?\')"><input type="hidden" name="csrf_token" value="' . escapeHtml(createCsrfToken())
+        . '"><input type="hidden" name="action" value="' . $action . '"><input type="hidden" name="id" value="' . $id . '">' . $extra . '<button class="btn btn-sm btn-' . $class . '">' . $label . '</button></form>';
+}
+
+function paymentTable(array $list, bool $actions): void
+{
+    echo '<div class="table-responsive"><table class="table align-middle"><tr><th>User</th><th>Reference</th><th>Amount (TZS)</th><th>Date</th><th>Status</th><th></th></tr>';
+    foreach ($list as $p) {
+        $color = ['Paid' => 'success', 'Pending' => 'warning', 'Failed' => 'danger'][$p['status']];
+        echo '<tr><td>' . escapeHtml($p['username']) . '</td><td>' . escapeHtml($p['reference']) . '</td><td>' . number_format((int)$p['amount']) . '</td><td>' . escapeHtml($p['created_at'])
+            . '</td><td><span class="badge text-bg-' . $color . '">' . $p['status'] . '</span></td><td>';
+        if ($actions && $p['status'] === 'Pending') echo form('Paid', (int)$p['id'], 'Approve', 'success') . form('Failed', (int)$p['id'], 'Reject', 'outline-danger');
+        echo '</td></tr>';
+    }
+    echo $list ? '</table></div>' : '<tr><td colspan="6">No payments yet.</td></tr></table></div>';
+}
+
+$pageTitle = 'Admin | ' . APP_NAME;
 require __DIR__ . '/includes/header.php';
 ?>
 <div class="app-shell">
-    <aside class="sidebar" id="sidebar">
-        <a class="brand" href="admin.php" aria-label="ElimuHub home">
-            <span class="brand-mark"><i class="fa-solid fa-book-open"></i></span>
-            <span><strong>ElimuHub</strong><small>Soma • Jifunze • Fanya Vizuri</small></span>
-        </a>
-        <div class="sidebar-label">WORKSPACE</div>
-        <a class="nav-link active" href="#library"><i class="fa-solid fa-book"></i> Digital Library</a>
-        <a class="nav-link" href="#upload"><i class="fa-solid fa-cloud-arrow-up"></i> Upload resources</a>
-        <a class="nav-link" href="logout.php"><i class="fa-solid fa-right-from-bracket"></i> Logout</a>
-        <div class="sidebar-bottom">
-            <div class="help-card">
-                <span class="help-icon"><i class="fa-regular fa-circle-question"></i></span>
-                <strong>Need help?</strong>
-                <p>Manage learning resources in one place.</p>
-            </div>
-            <div class="profile-row">
-                <div class="avatar">A</div>
-                <span><strong>Administrator</strong><small>Library manager</small></span>
-                <i class="fa-solid fa-ellipsis ms-auto"></i>
-            </div>
-        </div>
-    </aside>
+<?php adminSidebar($page); ?>
+<main class="main-content"><div class="p-3 p-lg-4">
+    <button type="button" class="mobile-menu mb-2" aria-label="Open navigation" onclick="document.getElementById('sidebar').classList.toggle('open')"><i class="fa-solid fa-bars"></i></button>
+    <form class="d-flex gap-2 mb-3">
+        <input type="hidden" name="page" value="<?= $h($page) ?>">
+        <input class="form-control" type="search" name="q" value="<?= $h($q) ?>" placeholder="Search resources, users, payments">
+        <a class="btn btn-dark text-nowrap" href="resources.php#upload">Upload resource</a>
+    </form>
+    <h1 class="h3 fw-bold"><?= ucfirst($page) ?></h1>
+    <?php if (!empty($_SESSION['flash'])): ?><div class="alert alert-info"><?= $h($_SESSION['flash']) ?></div><?php unset($_SESSION['flash']); endif; ?>
 
-    <main class="main-content">
-        <header class="topbar">
-            <button class="mobile-menu" id="menuToggle" aria-label="Open navigation"><i class="fa-solid fa-bars"></i></button>
-            <div class="breadcrumb-text">Workspace <i class="fa-solid fa-chevron-right"></i> <strong>Digital Library</strong></div>
-            <div class="topbar-right"><span class="status-dot"></span><span>Library workspace</span><div class="top-avatar">A</div></div>
-        </header>
+<?php if ($page === 'dashboard'):
+    $month = date('Y-m-01');
+    $res = rows($pdo, 'SELECT COUNT(*) total, COALESCE(SUM(created_at >= ?), 0) fresh, COALESCE(SUM(file_size), 0) bytes FROM educational_resources', [$month])[0];
+    $usr = rows($pdo, 'SELECT COUNT(*) total, COALESCE(SUM(created_at >= ?), 0) fresh FROM users', [$month])[0];
+    $months = [];
+    for ($i = 5; $i >= 0; $i--) {
+        $start = date('Y-m-01', strtotime("$month -$i months"));
+        $end = date('Y-m-01', strtotime("$start +1 month"));
+        $months[date('M', strtotime($start))] = [
+            (int)rows($pdo, "SELECT COALESCE(SUM(amount), 0) v FROM payments WHERE status = 'Paid' AND created_at >= ? AND created_at < ?", [$start, $end])[0]['v'],
+            (int)rows($pdo, 'SELECT COUNT(*) v FROM users WHERE created_at >= ? AND created_at < ?', [$start, $end])[0]['v'],
+        ];
+    }
+    $max = max(1, ...array_column($months, 0));
+    $cards = [['Total resources', number_format((int)$res['total']), '+' . (int)$res['fresh'] . ' this month'],
+        ['Registered users', number_format((int)$usr['total']), '+' . (int)$usr['fresh'] . ' this month'],
+        ['Revenue', 'TZS ' . number_format($months[date('M')][0]), 'This month'],
+        ['Storage used', formatBytes((int)$res['bytes']), 'Of ' . (int)setting($pdo, 'storage_gb', '5') . ' GB']];
+    $recent = rows($pdo, 'SELECT * FROM educational_resources WHERE title LIKE ? OR author LIKE ? OR subject LIKE ? ORDER BY id DESC LIMIT 4', [$like, $like, $like]);
+?>
+    <div class="row g-3 mb-3"><?php foreach ($cards as [$a, $b, $c]): ?><div class="col-sm-6 col-xl-3"><div class="card card-body"><small><?= $a ?></small><b class="fs-3"><?= $b ?></b><small class="text-muted"><?= $c ?></small></div></div><?php endforeach; ?></div>
+    <div class="card card-body mb-3"><b>Revenue and new users (last 6 months)</b>
+        <div class="d-flex gap-3 align-items-end text-center mt-3" style="height:190px">
+        <?php foreach ($months as $label => [$money, $new]): ?><div class="flex-fill"><small><?= number_format($money) ?></small><div class="bg-primary rounded-top" style="height:<?= (int)round($money / $max * 120) ?>px"></div><b><?= $label ?></b><small class="d-block"><?= $new ?> new users</small></div><?php endforeach; ?>
+        </div></div>
+    <div class="card card-body mb-3"><b>Quick actions</b><div class="d-flex flex-wrap gap-2 mt-2">
+        <?php foreach (['resources.php#upload' => 'Upload resource', '?page=users' => 'Add user', '?page=payments' => 'Review payments', '?page=reports' => 'View reports'] as $url => $label): ?><a class="btn btn-outline-dark" href="<?= $url ?>"><?= $label ?></a><?php endforeach; ?>
+    </div></div>
+    <div class="card card-body mb-3"><div class="d-flex justify-content-between"><b>Recent uploads</b><a href="resources.php#library">View all</a></div>
+    <?php foreach ($recent as $r): ?>
+        <div class="d-flex flex-wrap gap-2 border-top py-2 mt-2 align-items-center"><div class="me-auto"><b><?= $h($r['title']) ?></b><small class="d-block"><?= $h($r['author'] . ' · ' . $r['subject']) ?></small></div>
+        <span class="badge text-bg-light"><?= $h($r['educational_level']) ?></span><span class="badge text-bg-light"><?= $h($r['resource_type']) ?></span>
+        <a target="_blank" href="api/download.php?id=<?= (int)$r['id'] ?>&mode=view">View</a><button class="btn btn-link p-0 text-danger del" data-id="<?= (int)$r['id'] ?>">Delete</button></div>
+    <?php endforeach; ?></div>
+    <div class="card card-body"><div class="d-flex justify-content-between"><b>Recent payments</b><a href="?page=payments">View all</a></div><?php paymentTable(array_slice($payments, 0, 4), false); ?></div>
+    <script>
+    document.querySelectorAll('.del').forEach((b) => b.onclick = async () => {
+        if (!confirm('Delete this resource?')) return;
+        const body = new FormData();
+        body.append('id', b.dataset.id);
+        const res = await fetch('api/delete.php', { method: 'POST', headers: { 'X-CSRF-Token': <?= json_encode(createCsrfToken()) ?> }, body });
+        res.ok ? location.reload() : alert('Delete failed.');
+    });
+    </script>
 
-        <div class="page-wrap">
-            <section class="page-heading">
-                <div>
-                    <div class="eyebrow">ELIMUHUB WORKSPACE</div>
-                    <h1>Digital Library</h1>
-                    <p>Upload, organize and manage educational resources.</p>
-                </div>
-                <div class="heading-actions"><span class="secure-label"><i class="fa-solid fa-shield-halved"></i> Admin workspace</span></div>
-            </section>
+<?php elseif ($page === 'users'): ?>
+    <form method="post" class="card card-body mb-3"><b>Add user</b><div class="d-flex flex-wrap gap-2 mt-2">
+        <input type="hidden" name="csrf_token" value="<?= $h(createCsrfToken()) ?>"><input type="hidden" name="action" value="add_user">
+        <input class="form-control w-auto" name="username" placeholder="Username" required><input class="form-control w-auto" type="password" name="password" placeholder="Password" autocomplete="new-password" required><button class="btn btn-primary">Add</button>
+    </div></form>
+    <div class="table-responsive card card-body"><table class="table align-middle"><tr><th>Username</th><th>Registered</th><th>Status</th><th>Actions</th></tr>
+    <?php foreach ($users as $u): $id = (int)$u['id']; ?>
+        <tr><td><?= $h($u['full_name'] ?: $u['username']) ?><small class="d-block text-muted"><?= $h($u['phone'] ? $u['phone'] . ($u['phone_verified'] ? ' (verified)' : ' (not verified)') : 'No phone') ?></small></td><td><?= $h($u['created_at']) ?></td><td><?= $u['is_active'] ? 'Active' : 'Blocked' ?></td><td>
+        <?= form('toggle', $id, $u['is_active'] ? 'Block' : 'Unblock', 'outline-secondary') . form('reset', $id, 'Reset', 'outline-primary', '<input class="form-control form-control-sm" type="password" name="password" placeholder="New password" required>') . form('delete_user', $id, 'Delete', 'outline-danger') ?></td></tr>
+    <?php endforeach; ?></table></div>
 
-            <section class="stats-grid" aria-label="Library summary">
-                <article class="stat-card">
-                    <div class="stat-icon blue"><i class="fa-solid fa-book"></i></div>
-                    <div><span class="stat-label">Total resources</span><strong id="resourceCount">—</strong><small>In your digital library</small></div>
-                </article>
-                <article class="stat-card">
-                    <div class="stat-icon purple"><i class="fa-solid fa-hard-drive"></i></div>
-                    <div><span class="stat-label">Storage used</span><strong id="storageUsed">—</strong><small>Across all resources</small></div>
-                </article>
-                <article class="stat-card">
-                    <div class="stat-icon orange"><i class="fa-solid fa-layer-group"></i></div>
-                    <div><span class="stat-label">Subjects covered</span><strong id="subjectCount">—</strong><small>Distinct subjects</small></div>
-                </article>
-                <article class="stat-card">
-                    <div class="stat-icon green"><i class="fa-solid fa-cloud-arrow-up"></i></div>
-                    <div><span class="stat-label">Maximum file size</span><strong><?= escapeHtml($maxSizeLabel) ?></strong><small><?= escapeHtml(strtoupper(implode(', ', array_keys(ALLOWED_EXTENSIONS)))) ?></small></div>
-                </article>
-            </section>
+<?php elseif ($page === 'payments'): ?>
+    <div class="card card-body"><?php paymentTable($payments, true); ?></div>
 
-            <section class="panel upload-panel" id="upload">
-                <div class="section-heading">
-                    <div><span class="step-tag">01</span><h2>Upload a resource</h2><p>Add a book, document or learning material to your library.</p></div>
-                    <span class="required-note"><span class="required-star">*</span> Required fields</span>
-                </div>
-                <form id="resourceForm" novalidate autocomplete="off"
-                      data-max-bytes="<?= (int)MAX_UPLOAD_BYTES ?>"
-                      data-classes="<?= escapeHtml(json_encode(EDUCATION_LEVELS, JSON_UNESCAPED_UNICODE)) ?>">
-                    <input type="hidden" name="csrf_token" value="<?= escapeHtml($csrfToken) ?>">
-                    <div class="upload-layout">
-                        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Choose a resource file">
-                            <input type="file" id="resourceFile" name="resource_file" accept="<?= escapeHtml($acceptAttr) ?>" hidden>
-                            <div class="upload-cloud"><i class="fa-solid fa-cloud-arrow-up"></i></div>
-                            <h3>Drag and drop your file here</h3>
-                            <p>or <button class="browse-button" type="button" id="browseButton">browse files</button> from your device</p>
-                            <div class="format-pills">
-                                <?php foreach (array_keys(ALLOWED_EXTENSIONS) as $ext): ?><span><?= escapeHtml(strtoupper($ext)) ?></span><?php endforeach; ?>
-                            </div>
-                            <small>Maximum file size: <?= escapeHtml($maxSizeLabel) ?></small>
-                        </div>
-                        <div class="file-preview" id="filePreview" hidden>
-                            <div class="file-icon" id="fileIcon"><i class="fa-solid fa-file-lines"></i></div>
-                            <div class="file-details"><strong id="fileName">Selected file</strong><span id="fileMeta">—</span></div>
-                            <button type="button" class="icon-button remove-file" id="removeFile" aria-label="Remove selected file"><i class="fa-solid fa-xmark"></i></button>
-                        </div>
-                    </div>
+<?php elseif ($page === 'reports'): ?>
+    <?php foreach (['educational_level' => 'Resources by level', 'resource_type' => 'Resources by type'] as $col => $label): ?>
+        <div class="card card-body mb-3"><b><?= $label ?></b><table class="table">
+        <?php foreach (rows($pdo, "SELECT $col name, COUNT(*) total FROM educational_resources GROUP BY $col") as $r): ?><tr><td><?= $h($r['name']) ?></td><td><?= (int)$r['total'] ?></td></tr><?php endforeach; ?>
+        </table></div>
+    <?php endforeach; ?>
+    <a class="btn btn-outline-dark" href="?page=reports&export=users">Export users (CSV)</a> <a class="btn btn-outline-dark" href="?page=reports&export=payments">Export payments (CSV)</a>
 
-
-                    <div class="cover-row">
-                        <div class="cover-thumb" id="coverThumb" aria-hidden="true"><i class="fa-regular fa-image"></i></div>
-                        <div class="cover-info">
-                            <label class="form-label" for="coverFile">Cover image <small>(optional)</small></label>
-                            <input class="form-control" type="file" id="coverFile" name="cover_image" accept="image/jpeg,image/png,image/webp">
-                            <div class="cover-hint" id="coverHint">Created automatically from the first page of PDFs. For DOC, DOCX and PPTX you can upload your own (JPG, PNG or WebP, max 5 MB).</div>
-                        </div>
-                    </div>
-
-                    <div class="form-section-title"><i class="fa-regular fa-rectangle-list"></i> Resource information</div>
-                    <div class="row g-3">
-                        <div class="col-lg-6"><label class="form-label" for="title">Book / resource title <span>*</span></label><input class="form-control" id="title" name="title" maxlength="255" placeholder="e.g. Introduction to Biology" required></div>
-                        <div class="col-lg-6"><label class="form-label" for="author">Author <span>*</span></label><input class="form-control" id="author" name="author" maxlength="180" placeholder="Enter author name" required></div>
-                        <div class="col-12"><label class="form-label" for="description">Description</label><textarea class="form-control" id="description" name="description" rows="3" maxlength="2000" placeholder="Briefly describe this learning resource..."></textarea></div>
-                        <div class="col-md-6 col-lg-3">
-                            <label class="form-label" for="level">Educational level <span>*</span></label>
-                            <select class="form-select" id="level" name="educational_level" required>
-                                <option value="">Select level</option>
-                                <?php foreach (array_keys(EDUCATION_LEVELS) as $lvl): ?><option value="<?= escapeHtml($lvl) ?>"><?= escapeHtml($lvl) ?></option><?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="col-md-6 col-lg-3"><label class="form-label" for="className">Class <span>*</span></label><select class="form-select" id="className" name="class_name" required disabled><option value="">Select educational level first</option></select></div>
-                        <div class="col-md-6 col-lg-3"><label class="form-label" for="subject">Subject <span>*</span></label><input class="form-control" id="subject" name="subject" maxlength="120" placeholder="e.g. Mathematics" required></div>
-                        <div class="col-md-6 col-lg-3">
-                            <label class="form-label" for="resourceType">Resource type <span>*</span></label>
-                            <select class="form-select" id="resourceType" name="resource_type" required>
-                                <option value="">Select resource type</option>
-                                <?php foreach (RESOURCE_TYPES as $t): ?><option value="<?= escapeHtml($t) ?>"><?= escapeHtml($t) ?></option><?php endforeach; ?>
-                            </select>
-                        </div>
-                    </div>
-                    <div class="upload-footer">
-                        <div class="upload-progress-wrap" id="progressWrap" hidden><div class="progress-label"><span id="progressLabel">Uploading resource...</span><strong id="progressValue">0%</strong></div><div class="progress" role="progressbar" aria-label="Upload progress"><div class="progress-bar" id="progressBar" style="width:0%"></div></div></div>
-                        <div class="form-feedback" id="formFeedback" role="status" aria-live="polite"></div>
-                        <button class="btn btn-primary upload-button" type="submit" id="uploadButton"><i class="fa-solid fa-cloud-arrow-up"></i> <span>Upload resource</span></button>
-                    </div>
-                </form>
-            </section>
-
-            <section class="panel library-panel" id="library">
-                <div class="library-heading">
-                    <div class="section-heading mb-0"><div><span class="step-tag">02</span><h2>Uploaded resources</h2><p>Browse and manage the materials in your digital library.</p></div></div>
-                    <div class="library-count"><strong id="visibleCount">0</strong><span>resources found</span></div>
-                </div>
-                <div class="filters-row">
-                    <div class="search-box"><i class="fa-solid fa-magnifying-glass"></i><input type="search" id="searchInput" placeholder="Search by title, author or subject..." aria-label="Search resources"></div>
-                    <select class="form-select filter-select" id="levelFilter" aria-label="Filter by educational level"><option value="">All levels</option><?php foreach (array_keys(EDUCATION_LEVELS) as $lvl): ?><option value="<?= escapeHtml($lvl) ?>"><?= escapeHtml($lvl) ?></option><?php endforeach; ?></select>
-                    <select class="form-select filter-select" id="subjectFilter" aria-label="Filter by subject"><option value="">All subjects</option></select>
-                    <select class="form-select filter-select" id="typeFilter" aria-label="Filter by resource type"><option value="">All types</option><?php foreach (RESOURCE_TYPES as $t): ?><option value="<?= escapeHtml($t) ?>"><?= escapeHtml($t) ?></option><?php endforeach; ?></select>
-                </div>
-
-                <div class="empty-state" id="emptyState" hidden>
-                    <div class="empty-illustration" id="stateIcon"><i class="fa-solid fa-book-open-reader"></i></div>
-                    <h3 id="stateTitle">Your library is empty</h3>
-                    <p id="stateText">Upload your first resource and it will appear here.</p>
-                    <button type="button" class="btn btn-outline-primary" id="stateAction"><i class="fa-solid fa-plus"></i> <span>Add a resource</span></button>
-                </div>
-                <div class="resource-grid" id="resourceGrid" aria-live="polite"></div>
-                <nav class="pager" id="pager" aria-label="Resource pages" hidden></nav>
-            </section>
-            <footer class="page-footer"><span>© <?= date('Y') ?> ElimuHub. All rights reserved.</span><span>Digital learning, made accessible.</span></footer>
-        </div>
-    </main>
+<?php else: ?>
+    <form method="post" class="card card-body" style="max-width:460px">
+        <input type="hidden" name="csrf_token" value="<?= $h(createCsrfToken()) ?>"><input type="hidden" name="action" value="settings">
+        <label class="form-label">Storage limit shown on dashboard (GB)</label><input class="form-control mb-3" type="number" min="1" name="storage_gb" value="<?= (int)setting($pdo, 'storage_gb', '5') ?>">
+        <label class="form-label">New admin password (leave blank to keep)</label><input class="form-control mb-3" type="password" name="password" minlength="8" autocomplete="new-password">
+        <button class="btn btn-primary">Save</button>
+    </form>
+<?php endif; ?>
+</div></main>
 </div>
-
-<div class="modal fade" id="deleteModal" tabindex="-1" aria-labelledby="deleteModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered">
-        <div class="modal-content">
-            <div class="modal-body text-center">
-                <div class="modal-icon"><i class="fa-regular fa-trash-can"></i></div>
-                <h5 id="deleteModalLabel">Delete this resource?</h5>
-                <p><strong id="deleteTitle"></strong> and its file will be permanently removed from the library. This cannot be undone.</p>
-                <div class="modal-actions">
-                    <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
-                    <button type="button" class="btn btn-danger" id="confirmDelete">Delete</button>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<div class="toast-container position-fixed bottom-0 end-0 p-3">
-    <div class="toast align-items-center border-0" id="appToast" role="status" aria-live="polite" aria-atomic="true">
-        <div class="d-flex"><div class="toast-body" id="toastMessage"></div><button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button></div>
-    </div>
-</div>
-<?php require __DIR__ . '/includes/footer.php'; ?>
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
