@@ -9,6 +9,32 @@ $user = [
     'transactions' => [['Reading Charge', 'Apr 25, 2025', -50], ['Deposit', 'Apr 24, 2025', 500]],
 ];
 
+// Wallet halisi: inatoka kwenye table ya payments
+$user['balance'] = 0;
+$user['transactions'] = [];
+if (!$guest) {
+    require_once __DIR__ . '/includes/admin.php';
+    try {
+        $db = adminDb();
+        $amount = filter_var($_POST['amount'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 100, 'max_range' => 1000000]]);
+        $ref = trim((string)($_POST['reference'] ?? ''));
+        if ($amount && preg_match('/^[A-Za-z0-9 ]{4,60}$/', $ref) && verifyCsrfToken($_POST['csrf_token'] ?? null)) {
+            $db->prepare('INSERT INTO payments (user_id, amount, reference) VALUES (?, ?, ?)')->execute([$_SESSION['user_id'], $amount, $ref]);
+            notify($db, (int)$_SESSION['user_id'], t("ElimuHub: payment of TZS $amount (ref $ref) received. Waiting for confirmation.", "ElimuHub: malipo ya TZS $amount (namba $ref) yamepokelewa. Yanasubiri kuthibitishwa."));
+            header('Location: index.php?view=wallet');
+            exit;
+        }
+        $st = $db->prepare('SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC');
+        $st->execute([$_SESSION['user_id']]);
+        foreach ($st->fetchAll() as $p) {
+            if ($p['status'] === 'Paid') $user['balance'] += (int)$p['amount'];
+            $user['transactions'][] = [escapeHtml('Deposit (' . $p['status'] . ')'), date('M j, Y', strtotime($p['created_at'])), (int)$p['amount']];
+        }
+    } catch (Throwable $e) {
+        error_log('ElimuHub wallet: ' . $e->getMessage());
+    }
+}
+
 $view  = is_string($_GET['view'] ?? null) ? $_GET['view'] : 'home';
 $q     = cleanLine($_GET['q'] ?? '');
 $level = (string)($_GET['level'] ?? '');
@@ -164,8 +190,25 @@ function cards(array $list): void
 
 <?php elseif ($view === 'notifications'): ?>
     <h1 class="h3 fw-bold"><?= t('Notifications', 'Taarifa') ?></h1>
+    <?php if (!$guest) {
+        $st = adminDb()->prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 20');
+        $st->execute([$_SESSION['user_id']]);
+        foreach ($st->fetchAll() as $n) echo '<p class="box p-3">' . $h($n['message']) . ' <small class="text-muted">' . $h($n['created_at']) . '</small></p>';
+    } ?>
     <?php foreach ($recent as $r): ?><p class="box p-3"><?= t('New document', 'Nyaraka mpya') ?>: <b><?= $h($r['title']) ?></b> (<?= $h($r['upload_date']) ?>)</p><?php endforeach; ?>
     <?php if (!$recent): ?><p class="box p-3"><?= t('No new notifications.', 'Hakuna taarifa mpya.') ?></p><?php endif; ?>
+
+<?php elseif ($view === 'wallet'): ?>
+    <h1 class="h3 fw-bold"><?= t('My Wallet', 'Pochi Yangu') ?></h1>
+    <form method="post" class="box p-4 mb-3" style="max-width:480px">
+        <p><?= t('Balance', 'Salio') ?>: <b>TZS <?= number_format($user['balance']) ?></b></p>
+        <input type="hidden" name="csrf_token" value="<?= $h(createCsrfToken()) ?>">
+        <input class="form-control mb-2" type="number" name="amount" min="100" max="1000000" placeholder="TZS" required>
+        <input class="form-control mb-2" name="reference" minlength="4" maxlength="60" pattern="[A-Za-z0-9 ]+" placeholder="<?= t('Payment reference number', 'Namba ya muamala') ?>" required>
+        <button class="btn btn-success"><?= t('Submit payment', 'Wasilisha malipo') ?></button>
+        <small class="d-block mt-2"><?= t('The balance updates after the administrator confirms.', 'Salio litaongezeka baada ya admin kuthibitisha.') ?></small>
+    </form>
+    <?php foreach ($user['transactions'] as [$name, $date, $amount]): ?><p class="box p-2 mb-1"><?= $name ?>, TZS <?= number_format($amount) ?>, <?= $date ?></p><?php endforeach; ?>
 
 <?php else: ?>
     <h1 class="h3 fw-bold"><?= $menu[$view][0] ?></h1>
