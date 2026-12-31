@@ -23,5 +23,15 @@ function isAdmin(): bool
 
 function isStudent(): bool
 {
-    return !empty($_SESSION['user_id']);
+    if (empty($_SESSION['user_id'])) {
+        return false;
+    }
+    try {
+        $st = getDatabaseConnection()->prepare('SELECT * FROM users WHERE id = ?');
+        $st->execute([$_SESSION['user_id']]);
+        $row = $st->fetch();
+        return $row && ($row['is_active'] ?? 1);
+    } catch (Throwable $e) {
+        return true;
+    }
 }
