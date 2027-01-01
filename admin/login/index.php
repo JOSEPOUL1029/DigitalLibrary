@@ -1,13 +1,17 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/../../includes/bootstrap.php';
+require_once __DIR__ . '/../../includes/admin.php';
 
 $error = '';
 if (!isAdmin() && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     if (!verifyCsrfToken($_POST['csrf_token'] ?? null)) {
         $error = 'Muda umeisha. Jaribu tena.';
-    } elseif (($_POST['username'] ?? '') === ADMIN_USERNAME && ($_POST['password'] ?? '') === ADMIN_PASSWORD) {
+    } elseif (!throttle('admin|' . clientIp(), 5, 900)) {
+        $error = 'Majaribio ni mengi mno. Jaribu tena baada ya dakika 15.';
+    } elseif (($_POST['username'] ?? '') === ADMIN_USERNAME && checkAdminPassword((string)($_POST['password'] ?? ''))) {
         session_regenerate_id(true);
+        throttleClear('admin|' . clientIp());
         $_SESSION['is_admin'] = true;
     } else {
         $error = 'Username au password si sahihi.';

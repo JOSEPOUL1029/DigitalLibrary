@@ -10,6 +10,10 @@ if (!isStudent()) {
 }
 
 $id = filter_var($_POST['id'] ?? null, FILTER_VALIDATE_INT);
+require_once __DIR__ . '/../includes/access.php';
+if (secondsLeft(adminDb(), (int)$_SESSION['user_id']) <= 0) {
+    jsonResponse(['success' => false, 'message' => 'Payment required.'], 402);
+}
 $st = getDatabaseConnection()->prepare("SELECT stored_filename FROM educational_resources WHERE id = :id AND file_extension = 'pdf'");
 $st->execute(['id' => $id ?: 0]);
 $name = $st->fetchColumn();

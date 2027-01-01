@@ -9,6 +9,58 @@ $user = [
     'transactions' => [['Reading Charge', 'Apr 25, 2025', -50], ['Deposit', 'Apr 24, 2025', 500]],
 ];
 
+// Wallet halisi: inatoka kwenye table ya payments
+$user['balance'] = 0;
+$user['transactions'] = [];
+$history = [];
+$user['books'] = $user['hours'] = $user['progress'] = 0;
+if (!$guest) {
+    require_once __DIR__ . '/includes/admin.php';
+    try {
+        $db = adminDb();
+        $amount = filter_var($_POST['amount'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 100, 'max_range' => 1000000]]);
+        require_once __DIR__ . '/includes/azampay.php';
+        // namba inatoka kwenye database tu, haiwezi kubadilishwa na mtumiaji
+        $st = $db->prepare('SELECT phone FROM users WHERE id = ? AND phone_verified = 1');
+        $st->execute([$_SESSION['user_id']]);
+        $myPhone = (string)$st->fetchColumn();
+        if ($amount && $myPhone !== '' && verifyCsrfToken($_POST['csrf_token'] ?? null) && throttle('pay|' . $_SESSION['user_id'], 3, 600)) {
+            $auto = azampayEnabled();
+            $ref = $auto ? 'EH' . bin2hex(random_bytes(10)) : trim((string)($_POST['reference'] ?? ''));
+            $provider = (string)($_POST['provider'] ?? '');
+            if (preg_match('/^[A-Za-z0-9 ]{4,60}$/', $ref) && (!$auto || in_array($provider, ['Mpesa', 'Tigo', 'Airtel', 'Halopesa'], true))) {
+                $db->prepare('INSERT INTO payments (user_id, amount, reference) VALUES (?, ?, ?)')->execute([$_SESSION['user_id'], $amount, $ref]);
+                if ($auto && !azampayCheckout($myPhone, $amount, $provider, $ref)) {
+                    $db->prepare("UPDATE payments SET status = 'Failed' WHERE reference = ?")->execute([$ref]);
+                }
+                header('Location: index.php?view=wallet');
+                exit;
+            }
+        }
+        $st = $db->prepare('SELECT h.*, r.title FROM reading_history h JOIN educational_resources r ON r.id = h.resource_id WHERE h.user_id = ? ORDER BY h.updated_at DESC');
+        $st->execute([$_SESSION['user_id']]);
+        $history = $st->fetchAll();
+        $user['books'] = count($history);
+        $user['hours'] = round(array_sum(array_column($history, 'seconds')) / 3600, 1);
+        $user['progress'] = $history ? (int)round(array_sum(array_map(fn($r) => $r['max_page'] / max(1, $r['total_pages']), $history)) / count($history) * 100) : 0;
+        require_once __DIR__ . '/includes/access.php';
+        $st = $db->prepare('SELECT * FROM access_passes WHERE user_id = ? ORDER BY id DESC');
+        $st->execute([$_SESSION['user_id']]);
+        foreach ($st->fetchAll() as $pass) {
+            $user['balance'] -= (int)$pass['price'];
+            $user['transactions'][] = ['Reading (1 day)', date('M j, Y', (int)$pass['starts_at']), -(int)$pass['price']];
+        }
+        $st = $db->prepare('SELECT * FROM payments WHERE user_id = ? ORDER BY id DESC');
+        $st->execute([$_SESSION['user_id']]);
+        foreach ($st->fetchAll() as $p) {
+            if ($p['status'] === 'Paid') $user['balance'] += (int)$p['amount'];
+            $user['transactions'][] = [escapeHtml('Deposit (' . $p['status'] . ')'), date('M j, Y', strtotime($p['created_at'])), (int)$p['amount']];
+        }
+    } catch (Throwable $e) {
+        error_log('ElimuHub wallet: ' . $e->getMessage());
+    }
+}
+
 $view  = is_string($_GET['view'] ?? null) ? $_GET['view'] : 'home';
 $q     = cleanLine($_GET['q'] ?? '');
 $level = (string)($_GET['level'] ?? '');
@@ -37,6 +89,11 @@ try {
 } catch (Throwable $e) {
     error_log('ElimuHub dashboard: ' . $e->getMessage());
     $dbError = t('Documents are unavailable. Check that MySQL is running.', 'Nyaraka hazipatikani kwa sasa. Hakikisha MySQL inafanya kazi.');
+}
+
+if (!$guest && in_array($view, ['profile', 'settings'], true)) {
+    require_once __DIR__ . '/includes/account.php';
+    if ($view === 'settings') handleSettings(adminDb());
 }
 
 $h = 'escapeHtml';
@@ -164,8 +221,53 @@ function cards(array $list): void
 
 <?php elseif ($view === 'notifications'): ?>
     <h1 class="h3 fw-bold"><?= t('Notifications', 'Taarifa') ?></h1>
+    <?php if (!$guest) {
+        $st = adminDb()->prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 20');
+        $st->execute([$_SESSION['user_id']]);
+        foreach ($st->fetchAll() as $n) echo '<p class="box p-3">' . $h($n['message']) . ' <small class="text-muted">' . $h($n['created_at']) . '</small></p>';
+    } ?>
     <?php foreach ($recent as $r): ?><p class="box p-3"><?= t('New document', 'Nyaraka mpya') ?>: <b><?= $h($r['title']) ?></b> (<?= $h($r['upload_date']) ?>)</p><?php endforeach; ?>
     <?php if (!$recent): ?><p class="box p-3"><?= t('No new notifications.', 'Hakuna taarifa mpya.') ?></p><?php endif; ?>
+
+<?php elseif ($view === 'history'): ?>
+    <h1 class="h3 fw-bold"><?= t('Reading History', 'Historia ya Kusoma') ?></h1>
+    <?php foreach ($history as $r): $done = (int)round($r['max_page'] / max(1, $r['total_pages']) * 100); ?>
+        <div class="box p-3 mb-2 d-flex flex-wrap gap-3 align-items-center">
+            <div class="flex-grow-1"><b><?= $h($r['title']) ?></b>
+                <small class="d-block text-muted"><?= $r['finished_at'] ? t('Finished', 'Umemaliza') . ', ' : '' ?><?= t('Page', 'Ukurasa') ?> <?= (int)$r['last_page'] ?> / <?= (int)$r['total_pages'] ?>, <?= (int)ceil($r['seconds'] / 60) ?> <?= t('min', 'dakika') ?>, <?= $h($r['updated_at']) ?></small>
+                <div class="progress mt-1"><div class="progress-bar" style="width:<?= $done ?>%"><?= $done ?>%</div></div></div>
+            <a class="btn btn-primary btn-sm" href="reader.php?id=<?= (int)$r['resource_id'] ?>"><?= t('Continue', 'Endelea') ?></a>
+        </div>
+    <?php endforeach; ?>
+    <?php if (!$history): ?><p class="box p-3"><?= t('You have not read any book yet.', 'Bado hujasoma kitabu chochote.') ?></p><?php endif; ?>
+
+<?php elseif ($view === 'profile' || $view === 'settings'): ?>
+    <?php renderAccount(adminDb(), $view, (int)$user['balance'], (int)$user['books']); ?>
+
+<?php elseif ($view === 'wallet'): ?>
+    <h1 class="h3 fw-bold"><?= t('My Wallet', 'Pochi Yangu') ?></h1>
+    <form method="post" class="box p-4 mb-3" style="max-width:480px">
+        <p><?= t('Balance', 'Salio') ?>: <b>TZS <?= number_format($user['balance']) ?></b></p>
+        <input type="hidden" name="csrf_token" value="<?= $h(createCsrfToken()) ?>">
+        <input class="form-control mb-2" type="number" name="amount" min="100" max="1000000" placeholder="TZS" required>
+        <?php require_once __DIR__ . '/includes/azampay.php'; ?>
+        <label class="form-label"><?= t('Paying number (your registered number)', 'Namba ya kulipia (uliyojisajili nayo)') ?></label>
+        <input class="form-control mb-2" value="<?= $h($myPhone ?? '') ?>" readonly>
+        <?php if (empty($myPhone)): ?>
+            <p class="text-danger"><?= t('This account has no verified phone number.', 'Akaunti hii haina namba iliyothibitishwa.') ?></p>
+        <?php else: ?>
+            <?php if (azampayEnabled()): ?>
+                <select class="form-select mb-2" name="provider" required><option value="Mpesa">M-Pesa</option><option value="Tigo">Mixx by Yas (Tigo)</option><option value="Airtel">Airtel Money</option><option value="Halopesa">HaloPesa</option></select>
+                <button class="btn btn-success"><?= t('Pay by phone', 'Lipa kwa simu') ?></button>
+                <small class="d-block mt-2"><?= t('Enter your PIN on your phone when asked, then refresh this page.', 'Weka PIN kwenye simu ukiombwa, kisha refresh ukurasa huu.') ?></small>
+            <?php else: ?>
+                <input class="form-control mb-2" name="reference" minlength="4" maxlength="60" pattern="[A-Za-z0-9 ]+" placeholder="<?= t('Payment reference number', 'Namba ya muamala') ?>" required>
+                <button class="btn btn-success"><?= t('Submit payment', 'Wasilisha malipo') ?></button>
+                <small class="d-block mt-2"><?= t('Pay from the number above only. The balance updates after the administrator confirms.', 'Lipa kutoka namba iliyo juu tu. Salio litaongezeka baada ya admin kuthibitisha.') ?></small>
+            <?php endif; ?>
+        <?php endif; ?>
+    </form>
+    <?php foreach ($user['transactions'] as [$name, $date, $amount]): ?><p class="box p-2 mb-1"><?= $name ?>, TZS <?= number_format($amount) ?>, <?= $date ?></p><?php endforeach; ?>
 
 <?php else: ?>
     <h1 class="h3 fw-bold"><?= $menu[$view][0] ?></h1>

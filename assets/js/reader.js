@@ -32,7 +32,20 @@
     canvas.getContext('2d').drawImage(source, 0, 0);
   }
 
+  // ukurasa wa mwisho kwa dakika moja: kinawekwa alama ya kumalizika
+  let closing;
+  function watchEnd() {
+    clearTimeout(closing);
+    const end = current === pdf.numPages;
+    $('done').hidden = !end;
+    $('done').textContent = document.body.dataset.finished;
+    if (end) closing = setTimeout(() => save(0, 1), 60000);
+  }
+  // muda wa malipo ukiisha kitabu kinajifunga
+  setTimeout(() => location.replace('pay.php?id=' + id), Number(document.body.dataset.left) * 1000);
+
   function update() {
+    watchEnd();
     $('count').textContent = `${document.body.dataset.page} ${current} / ${pdf.numPages}`;
     $('prev').disabled = current === 1;
     $('next').disabled = current === pdf.numPages;
@@ -53,8 +66,17 @@
       leaf.style.visibility = 'hidden';
       current = n;
       update();
+      save();
     } finally { busy = false; }
   }
+
+  function save(seconds = 0, finished = 0) {
+    const body = new FormData();
+    Object.entries({ id, page: current, pages: pdf.numPages, seconds, finished }).forEach(([k, v]) => body.append(k, v));
+    return fetch('api/progress.php', { method: 'POST', headers: { 'X-CSRF-Token': token }, body }).catch(() => {});
+  }
+  // muda unahesabiwa tu ukurasa ukiwa unaonekana
+  setInterval(() => { if (pdf && !document.hidden && !document.body.classList.contains('hidden')) save(30); }, 30000);
 
   async function start() {
     const body = new FormData();
@@ -63,9 +85,11 @@
     if (!res.ok) throw new Error();
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     pdf = await pdfjsLib.getDocument({ data: await res.arrayBuffer(), isEvalSupported: false }).promise;
-    paint(page, await draw(1));
+    current = Math.min(Number(document.body.dataset.start) || 1, pdf.numPages);
+    paint(page, await draw(current));
     $('msg').hidden = true;
     update();
+    save();
   }
   start().catch(() => { $('msg').textContent = document.body.dataset.error; });
 
