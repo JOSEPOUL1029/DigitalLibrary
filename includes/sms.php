@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/../config/sms.php';
+require_once __DIR__ . '/../config/env.php';
 
 function normalizePhone(string $phone): ?string
 {
@@ -54,7 +55,7 @@ function sendOtp(PDO $pdo, int $userId, string $phone): void
         ->execute([password_hash($code, PASSWORD_DEFAULT), time() + 600, $userId]);
     $_SESSION['pending_id'] = $userId;
     $_SESSION['otp_sent'] = time();
-    $local = in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
+    $local = APP_ENV === 'development' && in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
     $_SESSION['test_code'] = smsTestMode() && $local ? $code : null;
     sendSms($phone, "ElimuHub: your verification code is $code. It expires in 10 minutes.");
 }
